@@ -78,12 +78,27 @@ BASE_UNIT_PRICE = {
     "Photo": 4.50,
 }
 
-TACTICS = ["BOGOF", "BOGOHP", "3 for 2", "Multibuy Price Point", "No Promotion"]
+# Actual promotable tactics (excludes "No Promotion", which is a state not a tactic)
+PROMO_TACTICS = ["BOGOF", "BOGOHP", "3 for 2", "Multibuy Price Point"]
+TACTICS = PROMO_TACTICS + ["No Promotion"]
 
 # Segments more likely to run premium-style mechanics vs value mechanics
 PREMIUM_SEGMENTS = {"Premium Alkaline", "Lithium", "Rechargeable"}
 
 MAX_WEEKS_PER_PRODUCT = 12  # weeks per year a single SKU can realistically be on promo
+WEEKS_IN_YEAR = 52
+
+# Colors used for the weekly calendar heatmap (order matters — index = code)
+CALENDAR_TACTICS = ["No Promotion"] + PROMO_TACTICS
+TACTIC_CODE = {t: i for i, t in enumerate(CALENDAR_TACTICS)}
+TACTIC_LABEL = {i: t for t, i in TACTIC_CODE.items()}
+TACTIC_COLORS = {
+    "No Promotion": "#E2E8F0",
+    "BOGOF": "#0BA1D8",
+    "BOGOHP": "#2FBE8F",
+    "3 for 2": "#F59E0B",
+    "Multibuy Price Point": "#8B5CF6",
+}
 
 
 def _rng_for(*parts) -> np.random.Generator:
@@ -126,8 +141,6 @@ def build_baseline(retailer: str) -> pd.DataFrame:
     catalog = build_product_catalog()
     df = catalog.copy()
 
-    rng = _rng_for("baseline", retailer)
-
     weekly_volume, baseline_weeks, baseline_tactic, lift_index = [], [], [], []
 
     for _, row in df.iterrows():
@@ -144,13 +157,15 @@ def build_baseline(retailer: str) -> pd.DataFrame:
         baseline_weeks.append(weeks)
 
         # Baseline tactic — premium segments lean BOGOHP / Multibuy Price Point,
-        # value segments lean BOGOF / 3 for 2, niche segments often unpromoted
+        # value segments lean BOGOF / 3 for 2, niche segments often unpromoted.
+        # NB: weeks == 0 always means "No Promotion"; weeks > 0 always means a
+        # real tactic (a SKU can't be "promoted for N weeks" with no tactic).
         if weeks == 0:
             tactic = "No Promotion"
         elif row["segment"] in PREMIUM_SEGMENTS:
             tactic = r.choice(["BOGOHP", "Multibuy Price Point", "3 for 2"], p=[0.5, 0.35, 0.15])
         elif row["segment"] in {"Hearing Aid", "Photo", "Watch/Electronic"}:
-            tactic = r.choice(["No Promotion", "3 for 2", "BOGOF"], p=[0.5, 0.3, 0.2])
+            tactic = r.choice(["3 for 2", "BOGOF"], p=[0.6, 0.4])
         else:
             tactic = r.choice(["BOGOF", "3 for 2", "BOGOHP"], p=[0.45, 0.35, 0.2])
         baseline_tactic.append(tactic)
@@ -176,31 +191,58 @@ def build_baseline(retailer: str) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def simulate_tactic_options(retailer: str) -> pd.DataFrame:
-    """For every product, simulate a lift index for EVERY tactic (not just the
-    baseline one) so the optimizer has real alternatives to choose from."""
+    """For every product, simulate a lift index for every REAL tactic (not
+    "No Promotion") so the optimizer has actual alternatives to choose from."""
     catalog = build_product_catalog()
     records = []
     for _, row in catalog.iterrows():
         r = _rng_for("tactic-options", retailer, row["sku"])
-        for tactic in TACTICS:
-            if tactic == "No Promotion":
-                lift = 1.0
-            else:
-                tactic_factor = {
-                    "BOGOF": 1.35,
-                    "BOGOHP": 1.15,
-                    "3 for 2": 1.20,
-                    "Multibuy Price Point": 1.10,
-                }[tactic]
-                # Premium segments respond a bit better to BOGOHP/Multibuy;
-                # value segments respond better to BOGOF/3-for-2
-                if row["segment"] in PREMIUM_SEGMENTS and tactic in {"BOGOHP", "Multibuy Price Point"}:
-                    tactic_factor *= 1.08
-                if row["segment"] not in PREMIUM_SEGMENTS and tactic in {"BOGOF", "3 for 2"}:
-                    tactic_factor *= 1.05
-                lift = tactic_factor * float(r.uniform(0.85, 1.25))
+        for tactic in PROMO_TACTICS:
+            tactic_factor = {
+                "BOGOF": 1.35,
+                "BOGOHP": 1.15,
+                "3 for 2": 1.20,
+                "Multibuy Price Point": 1.10,
+            }[tactic]
+            # Premium segments respond a bit better to BOGOHP/Multibuy;
+            # value segments respond better to BOGOF/3-for-2
+            if row["segment"] in PREMIUM_SEGMENTS and tactic in {"BOGOHP", "Multibuy Price Point"}:
+                tactic_factor *= 1.08
+            if row["segment"] not in PREMIUM_SEGMENTS and tactic in {"BOGOF", "3 for 2"}:
+                tactic_factor *= 1.05
+            lift = tactic_factor * float(r.uniform(0.85, 1.25))
             records.append({"sku": row["sku"], "tactic": tactic, "lift_index": round(lift, 3)})
     return pd.DataFrame(records)
+
+
+def preferred_week_order(retailer: str, sku: str) -> np.ndarray:
+    """A fixed (per retailer+SKU) preference order over the 52 weeks of the
+    year. Both baseline and optimized calendars draw from this same order —
+    so as a SKU's week count changes, its calendar grows/shrinks from the
+    same preferred weeks rather than jumping around randomly."""
+    r = _rng_for("calendar-order", retailer, sku)
+    return r.permutation(np.arange(1, WEEKS_IN_YEAR + 1))
+
+
+def weeks_to_calendar(preferred_order: np.ndarray, n_weeks: int, tactic_name: str) -> np.ndarray:
+    """Return a 52-length array of tactic codes (0 = No Promotion)."""
+    arr = np.zeros(WEEKS_IN_YEAR, dtype=int)
+    if n_weeks > 0 and tactic_name != "No Promotion":
+        idx = preferred_order[:n_weeks] - 1
+        arr[idx] = TACTIC_CODE[tactic_name]
+    return arr
+
+
+def tactic_colorscale():
+    """Stepped/discrete colorscale so each tactic code renders as a solid
+    color band in the heatmap (rather than a continuous gradient)."""
+    colors = [TACTIC_COLORS[t] for t in CALENDAR_TACTICS]
+    n = len(colors)
+    scale = []
+    for i, c in enumerate(colors):
+        scale.append([i / n, c])
+        scale.append([(i + 1) / n, c])
+    return scale
 
 
 # ----------------------------------------------------------------------------
@@ -216,8 +258,12 @@ def run_optimizer(
     mandatory_sku_support: bool,
     min_volume_threshold: bool,
     segment_share_cap: bool,
+    locked_skus=None,
 ) -> pd.DataFrame:
     df = baseline.copy().set_index("sku")
+    locked_skus = set(locked_skus or [])
+    is_locked = df.index.to_series().isin(locked_skus)
+
     best = tactic_options.copy()
 
     # Objective weighting: profit favors higher-margin tactics slightly less
@@ -229,7 +275,8 @@ def run_optimizer(
             best["tactic"].isin(["BOGOF", "3 for 2"]), 1.06, 1.0
         )
 
-    # Best tactic per SKU (what the optimizer would recommend if unconstrained)
+    # Best tactic per SKU (what the optimizer would recommend if unconstrained).
+    # Only real tactics are candidates — "No Promotion" is never "recommended".
     best_per_sku = best.loc[best.groupby("sku")["lift_index"].idxmax()].set_index("sku")
 
     # Minimum volume threshold: exclude bottom ~20% weekly-volume SKUs from
@@ -245,19 +292,23 @@ def run_optimizer(
         df["baseline_weeks"].sum() * 1.15
     )
 
-    # Mandatory minimum: SKUs that were promoted at baseline keep >=1 week
+    # Mandatory minimum: SKUs that were promoted at baseline keep >=1 week.
+    # Locked SKUs are pinned at their FULL baseline week count (not just 1)
+    # and are excluded from the growth pool entirely below.
     mandatory_min = pd.Series(0, index=df.index)
     if mandatory_sku_support:
         mandatory_min[df["baseline_weeks"] > 0] = 1
+    mandatory_min[is_locked] = df.loc[is_locked, "baseline_weeks"]
 
     allocated = mandatory_min.copy()
-    remaining_budget = total_budget - int(allocated.sum())
+    remaining_budget = max(total_budget - int(allocated.sum()), 0)
 
     # Candidate ranking: best simulated lift per SKU, restricted to those
-    # eligible for growth; segment share cap limits how much of the remaining
-    # budget any single segment can absorb.
+    # eligible for growth and NOT locked; segment share cap limits how much
+    # of the remaining budget any single segment can absorb.
     candidates = best_per_sku.join(df[["segment", "weekly_baseline_volume"]])
     candidates = candidates[eligible_for_growth.reindex(candidates.index, fill_value=True)]
+    candidates = candidates[~candidates.index.isin(locked_skus)]
     candidates = candidates.sort_values("lift_index", ascending=False)
 
     segment_budget_used = {seg: 0 for seg in SEGMENTS}
@@ -283,16 +334,24 @@ def run_optimizer(
 
     result = df.copy()
     result["optimized_weeks"] = allocated
-    result["optimized_tactic"] = np.where(
+    optimized_tactic = np.where(
         result["optimized_weeks"] > 0,
         best_per_sku["tactic"].reindex(result.index),
         "No Promotion",
     )
-    result["optimized_lift_index"] = np.where(
+    optimized_lift = np.where(
         result["optimized_weeks"] > 0,
         best_per_sku["lift_index"].reindex(result.index),
         1.0,
     )
+    # Locked SKUs keep their baseline tactic/lift exactly, regardless of what
+    # the optimizer would otherwise have recommended.
+    optimized_tactic = np.where(is_locked, df["baseline_tactic"], optimized_tactic)
+    optimized_lift = np.where(is_locked, df["baseline_lift_index"], optimized_lift)
+
+    result["optimized_tactic"] = optimized_tactic
+    result["optimized_lift_index"] = optimized_lift
+    result["locked"] = is_locked
     result = result.reset_index()
     return result
 
@@ -300,6 +359,9 @@ def run_optimizer(
 # ----------------------------------------------------------------------------
 # SIDEBAR
 # ----------------------------------------------------------------------------
+
+catalog_df = build_product_catalog()
+product_to_sku = dict(zip(catalog_df["product"], catalog_df["sku"]))
 
 st.sidebar.title("Filters & Controls")
 
@@ -311,7 +373,17 @@ objective = st.sidebar.selectbox(
 st.sidebar.markdown("---")
 st.sidebar.subheader("Constraints")
 cap_at_baseline_weeks = st.sidebar.checkbox("Cap total promoted weeks at baseline", value=True)
+
 mandatory_sku_support = st.sidebar.checkbox("Maintain mandatory SKU support", value=True)
+locked_products = st.sidebar.multiselect(
+    "SKUs to keep unchanged (locked at baseline)",
+    options=catalog_df["product"].tolist(),
+    default=[],
+    help="Selected SKUs keep their baseline tactic and weeks exactly — the "
+    "optimizer will not touch them, regardless of the other settings.",
+)
+locked_skus = {product_to_sku[p] for p in locked_products}
+
 min_volume_threshold = st.sidebar.checkbox("Enforce minimum volume threshold", value=True)
 segment_share_cap = st.sidebar.checkbox("Cap any single segment's share of weeks", value=False)
 
@@ -344,6 +416,7 @@ result_df = run_optimizer(
     mandatory_sku_support,
     min_volume_threshold,
     segment_share_cap,
+    locked_skus,
 )
 
 # ---- KPIs -------------------------------------------------------------
@@ -376,6 +449,9 @@ col3.metric(
 )
 col4.metric("Products Reallocated", f"{n_reallocated} of {len(result_df)}")
 
+if locked_skus:
+    st.caption(f"🔒 {len(locked_skus)} SKU(s) locked at baseline: " + ", ".join(locked_products))
+
 st.markdown("---")
 
 # ---- Charts -------------------------------------------------------------
@@ -406,45 +482,118 @@ with chart_col2:
 
 st.markdown("---")
 
-# ---- Product-level table -------------------------------------------------
+# ---- Product-level table (pivoted: one column per tactic) ----------------
 st.subheader(f"{retailer} — Product & Tactic Detail")
+st.caption("Weeks are shown under the tactic actually used, for baseline and optimized separately.")
 
 table_df = result_df[result_df["segment"].isin(segment_filter)].copy()
-table_df["delta_weeks"] = table_df["optimized_weeks"] - table_df["baseline_weeks"]
-table_df = table_df[
-    [
-        "segment",
-        "cell_size",
-        "product",
-        "unit_price",
-        "baseline_tactic",
-        "baseline_weeks",
-        "optimized_tactic",
-        "optimized_weeks",
-        "delta_weeks",
-    ]
-].sort_values(["segment", "cell_size", "product"])
 
-table_df.columns = [
-    "Segment",
-    "Cell Size",
-    "Product",
-    "Unit Price (£)",
-    "Baseline Tactic",
-    "Baseline Weeks",
-    "Optimized Tactic",
-    "Optimized Weeks",
-    "Δ Weeks",
-]
+pivot_df = table_df[["segment", "cell_size", "product", "unit_price", "locked"]].copy()
+for tactic in PROMO_TACTICS:
+    pivot_df[f"Baseline: {tactic}"] = np.where(
+        table_df["baseline_tactic"] == tactic, table_df["baseline_weeks"], 0
+    )
+for tactic in PROMO_TACTICS:
+    pivot_df[f"Optimized: {tactic}"] = np.where(
+        table_df["optimized_tactic"] == tactic, table_df["optimized_weeks"], 0
+    )
+pivot_df["Δ Total Weeks"] = table_df["optimized_weeks"] - table_df["baseline_weeks"]
+
+pivot_df = pivot_df.sort_values(["segment", "cell_size", "product"])
+pivot_df = pivot_df.rename(
+    columns={
+        "segment": "Segment",
+        "cell_size": "Cell Size",
+        "product": "Product",
+        "unit_price": "Unit Price (£)",
+        "locked": "Locked",
+    }
+)
+
+column_config = {"Unit Price (£)": st.column_config.NumberColumn(format="£%.2f")}
+for tactic in PROMO_TACTICS:
+    column_config[f"Baseline: {tactic}"] = st.column_config.NumberColumn(f"Baseline: {tactic}", help="Weeks")
+    column_config[f"Optimized: {tactic}"] = st.column_config.NumberColumn(f"Optimized: {tactic}", help="Weeks")
 
 st.dataframe(
-    table_df,
+    pivot_df,
     use_container_width=True,
     hide_index=True,
-    column_config={
-        "Unit Price (£)": st.column_config.NumberColumn(format="£%.2f"),
-    },
+    column_config=column_config,
 )
+
+st.markdown("---")
+
+# ---- Weekly promotional calendar -----------------------------------------
+st.subheader("Weekly Promotional Calendar — Baseline vs. Optimized")
+st.caption(
+    "52-week view for selected SKUs. Both rows draw from the same per-SKU "
+    "preferred week order, so a SKU's calendar grows/shrinks consistently "
+    "rather than jumping to unrelated weeks."
+)
+
+default_calendar_products = (
+    result_df.sort_values("optimized_weeks", ascending=False)["product"].head(2).tolist()
+)
+calendar_products = st.multiselect(
+    "Select SKUs to view their 52-week promotional calendar",
+    options=result_df["product"].tolist(),
+    default=default_calendar_products,
+)
+
+if calendar_products:
+    legend_html = "&nbsp;&nbsp;".join(
+        f'<span style="background:{TACTIC_COLORS[t]};padding:2px 10px;border-radius:3px;'
+        f'color:white;font-size:12px;">{t}</span>'
+        for t in CALENDAR_TACTICS
+    )
+    st.markdown(legend_html, unsafe_allow_html=True)
+    st.write("")
+
+    colorscale = tactic_colorscale()
+    week_labels = [f"W{w}" for w in range(1, WEEKS_IN_YEAR + 1)]
+
+    for product_name in calendar_products:
+        row = result_df.loc[result_df["product"] == product_name].iloc[0]
+        sku = row["sku"]
+        preferred = preferred_week_order(retailer, sku)
+
+        baseline_cal = weeks_to_calendar(preferred, int(row["baseline_weeks"]), row["baseline_tactic"])
+        optimized_cal = weeks_to_calendar(preferred, int(row["optimized_weeks"]), row["optimized_tactic"])
+
+        z = np.array([baseline_cal, optimized_cal])
+        text = np.array(
+            [
+                [TACTIC_LABEL[v] for v in baseline_cal],
+                [TACTIC_LABEL[v] for v in optimized_cal],
+            ]
+        )
+
+        fig3 = go.Figure(
+            data=go.Heatmap(
+                z=z,
+                x=week_labels,
+                y=["Baseline", "Optimized"],
+                zmin=-0.5,
+                zmax=len(CALENDAR_TACTICS) - 0.5,
+                colorscale=colorscale,
+                showscale=False,
+                text=text,
+                hovertemplate="%{y}, %{x}: %{text}<extra></extra>",
+                xgap=2,
+                ygap=6,
+            )
+        )
+        lock_note = "  🔒 locked" if row["locked"] else ""
+        fig3.update_layout(
+            title=f"{product_name} · {row['segment']} / {row['cell_size']}{lock_note}",
+            height=170,
+            margin=dict(l=10, r=10, t=36, b=10),
+            xaxis=dict(tickmode="array", tickvals=week_labels[::4]),
+        )
+        st.plotly_chart(fig3, use_container_width=True)
+else:
+    st.info("Select one or more SKUs above to see their weekly promotional calendar.")
 
 st.caption(
     "Illustrative mockup only. Product catalog, prices, volumes, and lift indices are "
